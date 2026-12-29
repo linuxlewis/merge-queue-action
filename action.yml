@@ -246,12 +246,86 @@ runs:
 
         if [ "$IS_BEHIND" -gt 0 ]; then
           echo "PR #$PR_NUM is $IS_BEHIND commits behind $BASE_BRANCH. Updating branch..."
-          if ! gh api -X PUT "/repos/$REPO/pulls/$PR_NUM/update-branch" \
-            --field expected_head_sha="$(gh pr view "$PR_NUM" --repo "$REPO" --json headRefOid --jq '.headRefOid')" \
-            2>&1; then
-            echo "::warning::Branch update API call failed for PR #$PR_NUM. Will retry next cycle."
-          else
+          EXPECTED_HEAD_SHA=$(gh pr view "$PR_NUM" --repo "$REPO" --json headRefOid --jq '.headRefOid') || EXPECTED_HEAD_SHA=""
+          UPDATE_OK=true
+          UPDATE_OUTPUT=$(gh api -X PUT "/repos/$REPO/pulls/$PR_NUM/update-branch" \
+            --field expected_head_sha="$EXPECTED_HEAD_SHA" 2>&1) || UPDATE_OK=false
+          if [ -n "$UPDATE_OUTPUT" ]; then
+            printf '%s\n' "$UPDATE_OUTPUT"
+          fi
+
+          if [ "$UPDATE_OK" = "true" ]; then
             echo "Branch updated. CI will re-run. Will merge on next cycle."
+          elif [[ "$UPDATE_OUTPUT" == *"Updating a stacked PR's branch via this endpoint is not supported."* ]] && \
+               [[ "$UPDATE_OUTPUT" == *"HTTP 403"* || "$UPDATE_OUTPUT" == *'"status":"403"'* ]]; then
+            # GitHub has no dedicated API for updating stacked PR branches.
+            # Merge the base branch into the PR branch only within the same repository.
+            FALLBACK_SKIP_REASON=""
+            if ! FALLBACK_PR=$(gh api "/repos/$REPO/pulls/$PR_NUM" 2>/dev/null); then
+              FALLBACK_SKIP_REASON="Could not read PR #$PR_NUM before updating its stacked branch. Will retry next cycle."
+            elif [ "$(echo "$FALLBACK_PR" | jq -r --arg repo "$REPO" '
+                  (.head.repo.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)
+                  and (.base.repo.full_name // "" | ascii_downcase) == ($repo | ascii_downcase)
+                ' 2>/dev/null)" != "true" ]; then
+              FALLBACK_SKIP_REASON="Stacked PR #$PR_NUM is not from a branch in $REPO (it may be a fork or a deleted fork). Update its branch manually."
+            elif [ -z "$EXPECTED_HEAD_SHA" ] || [ "$(echo "$FALLBACK_PR" | jq -r --arg sha "$EXPECTED_HEAD_SHA" --arg head "$HEAD_REF" --arg base "$BASE_BRANCH" '
+                  .state == "open" and .head.sha == $sha and .head.ref == $head and .base.ref == $base
+                  and $head != $base
+                ' 2>/dev/null)" != "true" ]; then
+              FALLBACK_SKIP_REASON="PR #$PR_NUM changed or has an unexpected branch. Skipping the stacked branch update; will retry next cycle."
+            fi
+
+            if [ -n "$FALLBACK_SKIP_REASON" ]; then
+              echo "::warning::$FALLBACK_SKIP_REASON"
+            else
+              echo "GitHub does not support update-branch for stacked PR #$PR_NUM. Merging $BASE_BRANCH into $HEAD_REF directly..."
+              FALLBACK_ERROR=$(mktemp)
+              FALLBACK_OK=true
+              FALLBACK_RESPONSE=$(gh api --include -X POST "/repos/$REPO/merges" \
+                -f base="$HEAD_REF" \
+                -f head="$BASE_BRANCH" 2>"$FALLBACK_ERROR") || FALLBACK_OK=false
+              FALLBACK_HTTP=$(echo "$FALLBACK_RESPONSE" | awk 'NR == 1 { print $2 }')
+              FALLBACK_BODY=$(echo "$FALLBACK_RESPONSE" | awk 'body { print } /^\r?$/ { body = 1 }')
+              FALLBACK_MESSAGE=$(echo "$FALLBACK_BODY" | jq -r '.message // empty' 2>/dev/null || true)
+              if [ -z "$FALLBACK_MESSAGE" ]; then
+                FALLBACK_MESSAGE=$(tr '\n' ' ' < "$FALLBACK_ERROR")
+              fi
+              rm -f "$FALLBACK_ERROR"
+              FALLBACK_DETAIL="HTTP unknown"
+              if [ -n "$FALLBACK_HTTP" ]; then
+                FALLBACK_DETAIL="HTTP $FALLBACK_HTTP"
+              fi
+              if [ -n "$FALLBACK_MESSAGE" ]; then
+                FALLBACK_DETAIL="$FALLBACK_DETAIL: $FALLBACK_MESSAGE"
+              fi
+
+              case "$FALLBACK_HTTP" in
+                201)
+                  FALLBACK_PARENT=$(echo "$FALLBACK_BODY" | jq -r '.parents[0].sha // empty' 2>/dev/null || true)
+                  if [ "$FALLBACK_OK" != "true" ]; then
+                    echo "::warning::Branch update API call failed for PR #$PR_NUM ($FALLBACK_DETAIL). Will retry next cycle."
+                  elif [ -n "$FALLBACK_PARENT" ] && [ "$FALLBACK_PARENT" != "$EXPECTED_HEAD_SHA" ]; then
+                    echo "::warning::The branch for PR #$PR_NUM changed while it was being updated. The next cycle will check CI on the current head before merging."
+                  else
+                    echo "Branch updated. CI will re-run. Will merge on next cycle."
+                  fi
+                  ;;
+                204)
+                  echo "Branch for PR #$PR_NUM is already up to date with $BASE_BRANCH. Will check again next cycle."
+                  ;;
+                409)
+                  echo "::warning::Could not update stacked PR #$PR_NUM because merging $BASE_BRANCH into $HEAD_REF has merge conflicts ($FALLBACK_DETAIL). Skipping for now; will check again next cycle."
+                  ;;
+                403)
+                  echo "::warning::GitHub refused to update stacked PR #$PR_NUM ($FALLBACK_DETAIL). Check that github-token has Contents: write, and Workflows: write if $BASE_BRANCH changed files in .github/workflows/, as well as branch protection rules and rate limits. Will retry next cycle."
+                  ;;
+                *)
+                  echo "::warning::Branch update API call failed for PR #$PR_NUM ($FALLBACK_DETAIL). Will retry next cycle."
+                  ;;
+              esac
+            fi
+          else
+            echo "::warning::Branch update API call failed for PR #$PR_NUM. Will retry next cycle."
           fi
           echo "::endgroup::"
           exit 0
