@@ -313,13 +313,75 @@ runs:
         case "$CI_STATE" in
           SUCCESS)
             echo "All checks passed! Merging PR #$PR_NUM..."
-            if gh pr merge "$PR_NUM" \
-              --repo "$REPO" \
-              --"$MERGE_METHOD" \
-              --delete-branch; then
+            # Merge through GitHub's asynchronous merge REST API, which is
+            # GitHub's recommended path for programmatic merges and the only
+            # one that supports stacked pull requests. Passing the head SHA
+            # makes GitHub cancel the merge if the PR is pushed meanwhile.
+            MERGED=false
+            MERGE_UUID=""
+            MERGE_RESPONSE=$(gh api --include -X PUT "/repos/$REPO/pulls/$PR_NUM/merge-async" \
+              -f merge_method="$MERGE_METHOD" \
+              -f merge_action="direct_merge" \
+              -f sha="$HEAD_SHA" 2>/dev/null || true)
+            MERGE_HTTP=$(echo "$MERGE_RESPONSE" | awk 'NR == 1 { print $2 }')
+            MERGE_BODY=$(echo "$MERGE_RESPONSE" | awk 'body { print } /^\r?$/ { body = 1 }')
+            MERGE_STATUS=$(echo "$MERGE_BODY" | jq -r '.status // empty' 2>/dev/null || true)
+            MERGE_MESSAGE=$(echo "$MERGE_BODY" | jq -r '.details.message // .message // empty' 2>/dev/null || true)
+
+            case "$MERGE_HTTP" in
+              200)
+                if [ "$MERGE_STATUS" = "merged" ]; then
+                  MERGED=true
+                fi
+                ;;
+              202|409)
+                MERGE_UUID=$(echo "$MERGE_BODY" | jq -r '.details.uuid // empty' 2>/dev/null || true)
+                if [ "$MERGE_HTTP" = "409" ]; then
+                  # Another async merge is already pending. Adopt it only if it
+                  # merges directly with the same method and head SHA.
+                  PENDING_METHOD=$(echo "$MERGE_BODY" | jq -r '.details.merge_method // empty' 2>/dev/null || true)
+                  PENDING_ACTION=$(echo "$MERGE_BODY" | jq -r '.details.merge_action // empty' 2>/dev/null || true)
+                  PENDING_SHA=$(echo "$MERGE_BODY" | jq -r '.details.expected_head_sha // empty' 2>/dev/null || true)
+                  if [ "$PENDING_METHOD" != "$MERGE_METHOD" ] || [ "$PENDING_ACTION" = "merge_queue" ] || [ "$PENDING_SHA" != "$HEAD_SHA" ]; then
+                    echo "Pending async merge for PR #$PR_NUM uses different options (method: $PENDING_METHOD, action: $PENDING_ACTION, head: $PENDING_SHA)."
+                    MERGE_UUID=""
+                  fi
+                fi
+                ;;
+            esac
+
+            # Poll the accepted (or adopted) merge request until it finishes.
+            if [ -n "$MERGE_UUID" ]; then
+              for _ in $(seq 1 30); do
+                sleep 2
+                MERGE_RESPONSE=$(gh api --include "/repos/$REPO/pulls/$PR_NUM/merge-async/$MERGE_UUID" 2>/dev/null || true)
+                MERGE_HTTP=$(echo "$MERGE_RESPONSE" | awk 'NR == 1 { print $2 }')
+                MERGE_BODY=$(echo "$MERGE_RESPONSE" | awk 'body { print } /^\r?$/ { body = 1 }')
+                MERGE_STATUS=$(echo "$MERGE_BODY" | jq -r '.status // empty' 2>/dev/null || true)
+                MERGE_MESSAGE=$(echo "$MERGE_BODY" | jq -r '.details.message // .message // empty' 2>/dev/null || true)
+                if [ "$MERGE_STATUS" != "pending" ]; then
+                  break
+                fi
+              done
+              if [ "$MERGE_STATUS" = "merged" ]; then
+                MERGED=true
+              fi
+            fi
+
+            if [ "$MERGED" = "true" ]; then
               echo "✅ PR #$PR_NUM merged successfully!"
+              # Delete the head branch, like gh pr merge --delete-branch did,
+              # unless it lives in a fork. 404/422 means it is already gone.
+              if [ "$(gh pr view "$PR_NUM" --repo "$REPO" --json isCrossRepository --jq '.isCrossRepository')" = "false" ]; then
+                DELETE_HTTP=$(gh api --include -X DELETE "/repos/$REPO/git/refs/heads/$ENCODED_HEAD_REF" 2>/dev/null | awk 'NR == 1 { print $2 }' || true)
+                case "$DELETE_HTTP" in
+                  204) echo "Deleted branch $HEAD_REF." ;;
+                  404|422) echo "Branch $HEAD_REF was already deleted." ;;
+                  *) echo "::warning::Merged PR #$PR_NUM, but could not delete branch $HEAD_REF (HTTP ${DELETE_HTTP:-unknown})." ;;
+                esac
+              fi
             else
-              echo "::warning::GitHub rejected the merge for PR #$PR_NUM. It will stay queued and retry next cycle."
+              echo "::warning::GitHub did not merge PR #$PR_NUM (HTTP ${MERGE_HTTP:-unknown}, status: ${MERGE_STATUS:-unknown}${MERGE_MESSAGE:+: $MERGE_MESSAGE}). It will stay queued and retry next cycle."
             fi
             ;;
           PENDING)

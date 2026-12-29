@@ -170,6 +170,8 @@ Developer adds "queue" label
     ✅ Merge!
 ```
 
+Merges go through GitHub's [asynchronous merge REST API](https://docs.github.com/rest/pulls/pulls#merge-a-pull-request-asynchronously) (`PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge-async` with `merge_action: direct_merge` and the PR head SHA), which GitHub recommends for programmatic merges and which supports stacked pull requests. The action polls the returned merge request until it is merged or fails, then deletes the head branch unless it comes from a fork. If the merge is rejected or still pending after about 60 seconds, the PR stays queued and is retried on the next cycle.
+
 PRs are processed one at a time, oldest first (FIFO). This avoids the exact problem of multiple PRs racing to merge and invalidating each other.
 
 Review approval is not hard-coded. The action inspects active GitHub branch rules for the target branch and only requires `reviewDecision: APPROVED` when those rules require approval, code owner review, last-push approval, or required reviewers. Rulesets with `required_approving_review_count: 0` are treated as approval-optional.
