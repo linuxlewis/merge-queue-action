@@ -170,6 +170,12 @@ Developer adds "queue" label
     ✅ Merge!
 ```
 
+To update a branch, the action first calls `PUT /repos/{owner}/{repo}/pulls/{pull_number}/update-branch` with the expected PR head SHA. GitHub rejects this call for stacked pull requests with HTTP 403 ("Updating a stacked PR's branch via this endpoint is not supported."). Only for that specific error, and only when the PR branch is in the same repository, the action falls back to [merging the base branch into the PR branch](https://docs.github.com/rest/branches/branches#merge-a-branch) (`POST /repos/{owner}/{repo}/merges` with base set to the PR branch and head set to the base branch). The action then ends the cycle and checks CI on the next run. Fork PRs are never updated through this fallback and must be updated manually.
+
+The merges endpoint does not accept an expected head SHA, so the action re-reads the PR just before calling it and skips the update if the PR changed. A 409 merge conflict, a 403 permission error, or any other failure logs a warning and leaves the PR queued for the next cycle. Conflicts detected by GitHub at the start of a cycle remove the PR from the queue. If the base branch changed `.github/workflows/` files, the token may also need `Workflows: Read & write` (add `permission-workflows: write` if you down-scope the GitHub App token).
+
+This fallback creates a merge commit and does not update other branches above the PR in the stack. GitHub requires a linear history to merge a stack; if GitHub reports that the stack is not linear, use **Rebase stack** on GitHub or run `gh stack rebase` and `gh stack push`.
+
 Merges go through GitHub's [asynchronous merge REST API](https://docs.github.com/rest/pulls/pulls#merge-a-pull-request-asynchronously) (`PUT /repos/{owner}/{repo}/pulls/{pull_number}/merge-async` with `merge_action: direct_merge` and the PR head SHA), which GitHub recommends for programmatic merges and which supports stacked pull requests. The action polls the returned merge request until it is merged or fails, then deletes the head branch unless it comes from a fork. If the merge is rejected or still pending after about 60 seconds, the PR stays queued and is retried on the next cycle.
 
 PRs are processed one at a time, oldest first (FIFO). This avoids the exact problem of multiple PRs racing to merge and invalidating each other.
